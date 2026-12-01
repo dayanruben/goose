@@ -54,7 +54,7 @@ fn describe_json_value(value: &Value) -> &'static str {
     }
 }
 
-fn output_token_limit_tool_error(function_name: &str, id: &str) -> ErrorData {
+pub(super) fn output_token_limit_tool_error(function_name: &str, id: &str) -> ErrorData {
     ErrorData {
         code: ErrorCode::INVALID_PARAMS,
         message: Cow::from(format!(
@@ -1301,7 +1301,7 @@ fn parse_streaming_chunk(line: &str) -> Result<Option<StreamingChunk>, ProviderE
     })
 }
 
-fn output_token_limit_marker(id: Option<String>) -> Message {
+pub(super) fn output_token_limit_marker(id: Option<String>) -> Message {
     let mut message = Message::assistant();
     if let Some(id) = id {
         message = message.with_id(id);
@@ -1412,6 +1412,7 @@ where
                     Some("tool_calls" | "length")
                 );
 
+                let mut stream_done = false;
                 if !is_complete {
                     let mut done = false;
                     while !done {
@@ -1419,7 +1420,8 @@ where
                             let response_str = response_chunk?;
                             if let Some(line) = strip_data_prefix(&response_str) {
                                 if line == "[DONE]" {
-                                    break 'outer;
+                                    stream_done = true;
+                                    break;
                                 }
 
                                 // A metadata frame here must NOT fall through to the
@@ -1640,7 +1642,11 @@ where
                 yield (
                     Some(msg),
                     usage,
-                )
+                );
+
+                if stream_done {
+                    break 'outer;
+                }
             } else if chunk.choices[0].delta.content.is_some() || chunk.choices[0].delta.reasoning_text().is_some() {
                 let mut content = Vec::new();
 
@@ -2935,6 +2941,32 @@ mod tests {
 
         assert_eq!(message.as_concat_text(), "Partial answer");
         assert!(message.metadata.output_token_limit_reached);
+        assert!(!message.reasoning_consumed_output_budget());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_response_to_message_marks_length_with_reasoning_and_empty_content() -> anyhow::Result<()>
+    {
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "Let me think through this at length...",
+                    "content": ""
+                },
+                "finish_reason": "length"
+            }]
+        });
+
+        let message = response_to_message(&response)?;
+
+        assert!(message.has_thinking_content());
+        assert!(!message.has_visible_output());
+        assert_eq!(message.as_concat_text(), "");
+        assert!(message.metadata.output_token_limit_reached);
+        assert!(message.reasoning_consumed_output_budget());
 
         Ok(())
     }
@@ -3460,6 +3492,27 @@ mod tests {
     }
 
     #[test]
+    fn test_create_request_preserves_configured_token_limit_for_unknown_reasoning_model(
+    ) -> anyhow::Result<()> {
+        let mut model_config =
+            test_model_config("nemotron-35-lightning").with_max_tokens(Some(4096));
+        model_config.reasoning = Some(true);
+        let model_config = model_config.with_thinking_effort(ThinkingEffort::High);
+        let request = create_request(
+            &model_config,
+            "system",
+            &[],
+            &[],
+            &ImageFormat::OpenAi,
+            false,
+        )?;
+        let obj = request.as_object().unwrap();
+        assert_eq!(obj.get("max_completion_tokens"), Some(&json!(4096)));
+        assert!(obj.get("max_tokens").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn test_request_params_preserve_reserved_fields() -> anyhow::Result<()> {
         let params = std::collections::HashMap::from([
             (
@@ -3758,6 +3811,7 @@ mod tests {
         tool_calls: Vec<String>,
         has_text_content: bool,
         text: String,
+        thinking: String,
         output_token_limit_message_ids: Vec<Option<String>>,
     }
 
@@ -3773,6 +3827,7 @@ mod tests {
             tool_calls: Vec::new(),
             has_text_content: false,
             text: String::new(),
+            thinking: String::new(),
             output_token_limit_message_ids: Vec::new(),
         };
 
@@ -3795,6 +3850,9 @@ mod tests {
                         MessageContentBlock::Text(text) if !text.text.is_empty() => {
                             result.has_text_content = true;
                             result.text.push_str(&text.text);
+                        }
+                        MessageContentBlock::Thinking(thinking) => {
+                            result.thinking.push_str(&thinking.thinking);
                         }
                         _ => {}
                     }
@@ -3915,6 +3973,28 @@ data: [DONE]
             vec![Some("chatcmpl-limit".to_string())]
         );
         assert_usage_yielded_once(&result, 10, 5, 15);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_marks_length_with_reasoning_and_empty_content() -> anyhow::Result<()> {
+        let response_lines = r#"
+data: {"id":"chatcmpl-reason-limit","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"I will reason until the budget runs out."},"finish_reason":null}]}
+data: {"id":"chatcmpl-reason-limit","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":40,"total_tokens":50}}
+data: [DONE]
+"#;
+
+        let result = run_streaming_test(response_lines).await?;
+
+        assert!(!result.has_text_content);
+        assert_eq!(result.text, "");
+        assert_eq!(result.thinking, "I will reason until the budget runs out.");
+        assert_eq!(
+            result.output_token_limit_message_ids,
+            vec![Some("chatcmpl-reason-limit".to_string())]
+        );
+        assert_usage_yielded_once(&result, 10, 40, 50);
 
         Ok(())
     }
@@ -5704,6 +5784,186 @@ data: [DONE]"#;
             saw_thinking,
             "expected thinking content from merged reasoning fields"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_done_before_finish_reason_emits_buffered_tool_call(
+    ) -> anyhow::Result<()> {
+        let response_lines = concat!(
+            r#"data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"echo hi\"}"}}]},"finish_reason":null}]}"#,
+            "\n\n",
+            "data: [DONE]",
+        );
+        let lines: Vec<String> = response_lines.lines().map(|s| s.to_string()).collect();
+        let response_stream = tokio_stream::iter(lines.into_iter().map(Ok));
+        let mut messages = std::pin::pin!(response_to_streaming_message(response_stream));
+
+        let mut requests = Vec::new();
+        while let Some(result) = messages.next().await {
+            let (message, _usage) = result?;
+            if let Some(msg) = message {
+                for content in &msg.content {
+                    if let MessageContentBlock::ToolRequest(req) = content {
+                        requests.push(req.clone());
+                    }
+                }
+            }
+        }
+
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, "call_1");
+        let tool_call = requests[0]
+            .tool_call
+            .as_ref()
+            .expect("tool call should parse");
+        assert_eq!(tool_call.name, "shell");
+        assert_eq!(tool_call.arguments, Some(object!({"command": "echo hi"})));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_done_before_finish_reason_stops_at_done() -> anyhow::Result<()> {
+        let response_lines = concat!(
+            r#"data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":"}}]},"finish_reason":null}]}"#,
+            "\n",
+            r#"data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"echo hi\"}"}}]},"finish_reason":null}]}"#,
+            "\n",
+            "data: [DONE]\n",
+            "data: {not valid json}",
+        );
+        let lines: Vec<String> = response_lines.lines().map(|s| s.to_string()).collect();
+        let response_stream = tokio_stream::iter(lines.into_iter().map(Ok));
+        let mut messages = std::pin::pin!(response_to_streaming_message(response_stream));
+
+        let mut requests = Vec::new();
+        while let Some(result) = messages.next().await {
+            let (message, _usage) = result?;
+            if let Some(msg) = message {
+                for content in &msg.content {
+                    if let MessageContentBlock::ToolRequest(req) = content {
+                        requests.push(req.clone());
+                    }
+                }
+            }
+        }
+
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, "call_1");
+        let tool_call = requests[0]
+            .tool_call
+            .as_ref()
+            .expect("tool call should parse");
+        assert_eq!(tool_call.name, "shell");
+        assert_eq!(tool_call.arguments, Some(object!({"command": "echo hi"})));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_done_after_finish_reason_tool_calls_unchanged() -> anyhow::Result<()> {
+        let response_lines = concat!(
+            r#"data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"echo hi\"}"}}]},"finish_reason":null}]}"#,
+            "\n",
+            r#"data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "\n",
+            "data: [DONE]",
+        );
+        let lines: Vec<String> = response_lines.lines().map(|s| s.to_string()).collect();
+        let response_stream = tokio_stream::iter(lines.into_iter().map(Ok));
+        let mut messages = std::pin::pin!(response_to_streaming_message(response_stream));
+
+        let mut requests = Vec::new();
+        while let Some(result) = messages.next().await {
+            let (message, _usage) = result?;
+            if let Some(msg) = message {
+                for content in &msg.content {
+                    if let MessageContentBlock::ToolRequest(req) = content {
+                        requests.push(req.clone());
+                    }
+                }
+            }
+        }
+
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, "call_1");
+        let tool_call = requests[0]
+            .tool_call
+            .as_ref()
+            .expect("tool call should parse");
+        assert_eq!(tool_call.name, "shell");
+        assert_eq!(tool_call.arguments, Some(object!({"command": "echo hi"})));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_done_before_finish_reason_with_incomplete_arguments_surfaces_error(
+    ) -> anyhow::Result<()> {
+        let response_lines = concat!(
+            r#"data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"echo hi"}}]},"finish_reason":null}]}"#,
+            "\n\n",
+            "data: [DONE]",
+        );
+        let lines: Vec<String> = response_lines.lines().map(|s| s.to_string()).collect();
+        let response_stream = tokio_stream::iter(lines.into_iter().map(Ok));
+        let mut messages = std::pin::pin!(response_to_streaming_message(response_stream));
+
+        let mut requests = Vec::new();
+        while let Some(result) = messages.next().await {
+            let (message, _usage) = result?;
+            if let Some(msg) = message {
+                for content in &msg.content {
+                    if let MessageContentBlock::ToolRequest(req) = content {
+                        requests.push(req.clone());
+                    }
+                }
+            }
+        }
+
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, "call_1");
+        let err = requests[0]
+            .tool_call
+            .as_ref()
+            .expect_err("incomplete arguments should surface parse error");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("truncated"),
+            "unexpected error message: {}",
+            err.message
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_plain_text_ending_with_done_unchanged() -> anyhow::Result<()> {
+        let response_lines = concat!(
+            r#"data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello "},"finish_reason":null}]}"#,
+            "\n",
+            r#"data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"world"},"finish_reason":null}]}"#,
+            "\n",
+            "data: [DONE]",
+        );
+        let lines: Vec<String> = response_lines.lines().map(|s| s.to_string()).collect();
+        let response_stream = tokio_stream::iter(lines.into_iter().map(Ok));
+        let mut messages = std::pin::pin!(response_to_streaming_message(response_stream));
+
+        let mut text = String::new();
+        let mut tool_calls = 0usize;
+        while let Some(result) = messages.next().await {
+            let (message, _usage) = result?;
+            if let Some(msg) = message {
+                for content in &msg.content {
+                    match content {
+                        MessageContentBlock::Text(t) => text.push_str(&t.text),
+                        MessageContentBlock::ToolRequest(_) => tool_calls += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert_eq!(text, "Hello world");
+        assert_eq!(tool_calls, 0);
         Ok(())
     }
 
